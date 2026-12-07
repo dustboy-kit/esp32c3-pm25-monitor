@@ -1,0 +1,91 @@
+# BLE broadcast of the PM readings, next to Wi-Fi. Same frames as the DustBoy NC28
+# (laris-co/DustBoy-Oracle#43, templates/display/ble_frames.yml), so the iPad DustBoy app
+# and the NC28 picker see a kit with no change on their side.
+#
+# Advertising only: nothing connects, nothing is paired. Two frames take turns every 2 s:
+#   BTHome v2  service data 0xFCD2, not encrypted: PM2.5 (0x0D) and PM10 (0x0E), uint16 µg/m³,
+#              then the name DBK-xxxxxx (last 3 MAC bytes). The kit has no temperature or humidity
+#              sensor, so those objects are left out. This is the frame a scanner keys on, by address.
+#   iBeacon    UUID d057b0e1-0028-4a71-8c5e-6e7c28000901 (the NC28's), major = PM2.5, minor = PM10.
+#              It has no name: two devices on this UUID differ only by their readings.
+#
+# Nothing goes out while the PMS7003 warms up or its reading is stale: no frame beats a wrong one.
+# Improv over BLE (esp32_improv, Wi-Fi setup) owns the radio until Wi-Fi is set up and Improv has
+# stopped; only then are the GAP calls below made, so the setup flow never loses its advert.
+# Switch "BLE Broadcast" (web page, MQTT, Home Assistant) turns it off and on; it is remembered.
+
+esp32_improv:
+  id: dbk_improv
+
+switch:
+  - platform: template
+    name: "BLE Broadcast"
+    id: ble_broadcast
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_off:
+      - lambda: 'if (!id(dbk_improv).is_active()) esp_ble_gap_stop_advertising();'
+
+interval:
+  - interval: 2s
+    then:
+      - lambda: |-
+          static bool sending = false;
+          bool stale = millis() < (${warmup_seconds} * 1000UL) || id(last_pms_update_ms) == 0 ||
+                       (uint32_t) (millis() - id(last_pms_update_ms)) > (${stale_seconds} * 1000UL);
+          if (id(dbk_improv).is_active() || !esp32_ble::global_ble->is_active()) { sending = false; return; }
+          if (!id(ble_broadcast).state || stale) {
+            if (sending) esp_ble_gap_stop_advertising();
+            sending = false;
+            return;
+          }
+          static bool ibeacon = false;
+          ibeacon = !ibeacon;
+          float pm25 = id(pms_pm25).state, pm10 = id(pms_pm10).state;
+          auto u16 = [](float v) -> uint16_t {
+            if (std::isnan(v) || v < 0) return 0xFFFF;
+            return v > 65534 ? 65534 : (uint16_t) lroundf(v);
+          };
+          uint8_t a[31];
+          int n = 0;
+          a[n++] = 2; a[n++] = 0x01; a[n++] = 0x06;               // flags: LE only, general discoverable
+          if (ibeacon) {
+            static const uint8_t uuid[16] = {0xD0, 0x57, 0xB0, 0xE1, 0x00, 0x28, 0x4A, 0x71,
+                                             0x8C, 0x5E, 0x6E, 0x7C, 0x28, 0x00, 0x09, 0x01};
+            a[n++] = 0x1A; a[n++] = 0xFF; a[n++] = 0x4C; a[n++] = 0x00; a[n++] = 0x02; a[n++] = 0x15;
+            memcpy(a + n, uuid, 16); n += 16;
+            uint16_t ma = u16(pm25), mi = u16(pm10);
+            a[n++] = ma >> 8; a[n++] = ma & 0xFF;                  // big-endian, as iBeacon wants
+            a[n++] = mi >> 8; a[n++] = mi & 0xFF;
+            a[n++] = (uint8_t) -59;                                // measured power at 1 m
+          } else {
+            int s = n;
+            a[n++] = 0; a[n++] = 0x16; a[n++] = 0xD2; a[n++] = 0xFC; // service data, UUID 0xFCD2
+            a[n++] = 0x40;                                         // BTHome v2, not encrypted
+            auto obj = [&](uint8_t id_, uint16_t v) { a[n++] = id_; a[n++] = v & 0xFF; a[n++] = v >> 8; };
+            if (!std::isnan(pm25)) obj(0x0D, u16(pm25));           // µg/m³
+            if (!std::isnan(pm10)) obj(0x0E, u16(pm10));
+            a[s] = n - s - 1;
+            static char name[11] = {0};
+            if (name[0] == 0) {
+              uint8_t mac[6];
+              get_mac_address_raw(mac);
+              snprintf(name, sizeof(name), "DBK-%02X%02X%02X", mac[3], mac[4], mac[5]);
+            }
+            int len = strlen(name);
+            if (n + 2 + len <= 31) { a[n++] = len + 1; a[n++] = 0x09; memcpy(a + n, name, len); n += len; }
+          }
+          static esp_ble_adv_params_t prm = {
+              .adv_int_min = 0x140, .adv_int_max = 0x1E0,            // 200..300 ms: light on the shared radio
+              .adv_type = ADV_TYPE_NONCONN_IND,                      // broadcast only
+              .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
+              .peer_addr = {0}, .peer_addr_type = BLE_ADDR_TYPE_PUBLIC,
+              .channel_map = ADV_CHNL_ALL,
+              .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+          };
+          esp_ble_gap_stop_advertising();
+          esp_err_t e = esp_ble_gap_config_adv_data_raw(a, n);
+          if (e == ESP_OK) e = esp_ble_gap_start_advertising(&prm);  // the stack runs these in order
+          if (e != ESP_OK) ESP_LOGW("bthome", "advertising: %s", esp_err_to_name(e));
+          sending = e == ESP_OK;
