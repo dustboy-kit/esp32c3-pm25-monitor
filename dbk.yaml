@@ -37,3 +37,4 @@ packages:
   oled: !include packages/oled.yaml
   diagnostics: !include packages/diagnostics.yaml
   mqtt: !include packages/mqtt.yaml
+  bthome: !include packages/bthome.yaml
