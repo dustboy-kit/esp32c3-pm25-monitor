@@ -4,12 +4,14 @@
 #
 # Advertising only: nothing connects, nothing is paired. Two frames take turns every 2 s:
 #   BTHome v2  service data 0xFCD2, not encrypted: PM2.5 (0x0D) and PM10 (0x0E), uint16 µg/m³,
-#              then the name DBK-xxxxxx (last 3 MAC bytes). The kit has no temperature or humidity
+#              stable flag (0x0F), then the name DBK-xxxxxx (last 3 MAC bytes). The kit has no temperature or humidity
 #              sensor, so those objects are left out. This is the frame a scanner keys on, by address.
 #   iBeacon    UUID d057b0e1-0028-4a71-8c5e-6e7c28000901 (the NC28's), major = PM2.5, minor = PM10.
 #              It has no name: two devices on this UUID differ only by their readings.
 #
-# Nothing goes out while the PMS7003 warms up or its reading is stale: no frame beats a wrong one.
+# BTHome also carries 0x0F (generic boolean) = stable: 0 for the first 60 s after boot while the PMS7003
+# warms up, 1 after. Values go out from the first reading; a reader shows "warming up" while it is 0.
+# The iBeacon has no room for the flag. Nothing goes out before the first reading or when it is stale.
 # Improv over BLE (esp32_improv, Wi-Fi setup) owns the radio until Wi-Fi is set up and Improv has
 # stopped; only then are the GAP calls below made, so the setup flow never loses its advert.
 # Switch "BLE Broadcast" (web page, MQTT, Home Assistant) turns it off and on; it is remembered.
@@ -32,7 +34,8 @@ interval:
     then:
       - lambda: |-
           static bool sending = false;
-          bool stale = millis() < (${warmup_seconds} * 1000UL) || id(last_pms_update_ms) == 0 ||
+          // Send from the first reading on (Nat, 2026-12-08: "broadcast value asap but mark is stable or not").
+          bool stale = id(last_pms_update_ms) == 0 ||
                        (uint32_t) (millis() - id(last_pms_update_ms)) > (${stale_seconds} * 1000UL);
           if (id(dbk_improv).is_active() || !esp32_ble::global_ble->is_active()) { sending = false; return; }
           if (!id(ble_broadcast).state || stale) {
@@ -66,6 +69,7 @@ interval:
             auto obj = [&](uint8_t id_, uint16_t v) { a[n++] = id_; a[n++] = v & 0xFF; a[n++] = v >> 8; };
             if (!std::isnan(pm25)) obj(0x0D, u16(pm25));           // µg/m³
             if (!std::isnan(pm10)) obj(0x0E, u16(pm10));
+            a[n++] = 0x0F; a[n++] = millis() >= 60000UL ? 1 : 0;   // generic boolean: 1 = stable (warm-up over)
             a[s] = n - s - 1;
             static char name[11] = {0};
             if (name[0] == 0) {
